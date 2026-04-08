@@ -8,9 +8,6 @@ type ActionPolicy struct{}
 
 // RegisterTools registers all Redfish MCP tools on the server.
 func RegisterTools(s *mcp.Server, client Client, actionPolicy *ActionPolicy) {
-	registerInventoryTools(s, client)
+	registerInventoryToolsImpl(s, client)
 	registerStatusTools(s, client)
 }
-
-// registerInventoryTools is a placeholder until step 09.
-func registerInventoryTools(s *mcp.Server, client Client) {}
