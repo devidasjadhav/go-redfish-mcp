@@ -5,11 +5,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	defaultRetryAttempts = 3
+	defaultRetryDelay    = 200 * time.Millisecond
 )
 
 // NewClient creates a live Redfish client over HTTP.
@@ -39,24 +46,95 @@ func NewClient(cfg *ClientConfig) (Client, error) {
 	}
 
 	lc := &liveClient{
-		cfg:     *cfg,
-		http:    hc,
-		base:    endpoint,
-		mu:      sync.Mutex{},
-		closed:  false,
-		tracker: newStatusTracker(endpoint, authMode),
+		cfg:          *cfg,
+		http:         hc,
+		base:         endpoint,
+		mu:           sync.Mutex{},
+		closed:       false,
+		sessionToken: strings.TrimSpace(cfg.SessionToken),
+		tracker:      newStatusTracker(endpoint, authMode),
+	}
+	if strings.TrimSpace(cfg.SessionID) != "" {
+		lc.sessionURI = normalizeResourceURI(cfg.SessionID, "/redfish/v1/SessionService/Sessions")
+	}
+	if !cfg.BasicAuth && lc.sessionToken == "" {
+		if err := lc.loginSession(); err != nil {
+			return nil, err
+		}
 	}
 	lc.tracker.setConnected(true)
 	return lc, nil
 }
 
 type liveClient struct {
-	cfg     ClientConfig
-	http    *http.Client
-	base    string
-	mu      sync.Mutex
-	closed  bool
-	tracker *statusTracker
+	cfg          ClientConfig
+	http         *http.Client
+	base         string
+	mu           sync.Mutex
+	closed       bool
+	sessionToken string
+	sessionURI   string
+	tracker      *statusTracker
+}
+
+func (c *liveClient) loginSession() error {
+	loginURL := c.base + "/redfish/v1/SessionService/Sessions"
+	payload := map[string]string{"UserName": c.cfg.Username, "Password": c.cfg.Password}
+	body, _ := json.Marshal(payload)
+
+	req, err := http.NewRequest(http.MethodPost, loginURL, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("session login request creation failed: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("OData-Version", "4.0")
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("session login request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("session login failed (HTTP %d): %s", resp.StatusCode, string(respBody))
+	}
+
+	token := resp.Header.Get("X-Auth-Token")
+	if token == "" {
+		return fmt.Errorf("session login succeeded but no X-Auth-Token in response")
+	}
+	c.sessionToken = token
+
+	loc := resp.Header.Get("Location")
+	if loc != "" {
+		if strings.HasPrefix(loc, "/") {
+			c.sessionURI = c.base + loc
+		} else {
+			c.sessionURI = loc
+		}
+	}
+	return nil
+}
+
+func (c *liveClient) logoutSession() {
+	if c.sessionURI == "" || c.sessionToken == "" {
+		return
+	}
+	req, err := http.NewRequest(http.MethodDelete, c.sessionURI, nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("X-Auth-Token", c.sessionToken)
+	req.Header.Set("OData-Version", "4.0")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return
+	}
+	resp.Body.Close()
+	c.sessionToken = ""
+	c.sessionURI = ""
 }
 
 func (c *liveClient) ServiceRoot() (*ServiceRootData, error) {
@@ -320,7 +398,80 @@ func (c *liveClient) SimpleUpdate(params SimpleUpdateParams) (*AsyncResult, erro
 }
 
 func (c *liveClient) MultipartHTTPPushUpdate(params MultipartPushParams) (*AsyncResult, error) {
-	return nil, c.fail(fmt.Errorf("multipart HTTP push update is not implemented in live client"))
+	usData := map[string]interface{}{}
+	if err := c.getJSON("/redfish/v1/UpdateService", &usData, nil); err != nil {
+		return nil, err
+	}
+	pushURI := strVal(usData, "MultipartHttpPushUri")
+	if pushURI == "" {
+		return nil, c.fail(fmt.Errorf("MultipartHttpPushUri not available on UpdateService"))
+	}
+	if !strings.HasPrefix(pushURI, "/") {
+		pushURI = "/" + pushURI
+	}
+
+	updateParams := map[string]interface{}{}
+	if len(params.Targets) > 0 {
+		updateParams["Targets"] = params.Targets
+	}
+	if params.OperationApplyTime != "" {
+		updateParams["@Redfish.OperationApplyTime"] = params.OperationApplyTime
+	}
+
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	paramsField, err := writer.CreateFormField("UpdateParameters")
+	if err != nil {
+		return nil, c.fail(fmt.Errorf("multipart form field creation failed: %w", err))
+	}
+	if err := json.NewEncoder(paramsField).Encode(updateParams); err != nil {
+		return nil, c.fail(fmt.Errorf("multipart params encoding failed: %w", err))
+	}
+
+	file, err := os.Open(params.FilePath)
+	if err != nil {
+		return nil, c.fail(fmt.Errorf("failed to open firmware file %s: %w", params.FilePath, err))
+	}
+	defer file.Close()
+
+	fileField, err := writer.CreateFormFile("UpdateFile", params.FilePath)
+	if err != nil {
+		return nil, c.fail(fmt.Errorf("multipart file field creation failed: %w", err))
+	}
+	if _, err := io.Copy(fileField, file); err != nil {
+		return nil, c.fail(fmt.Errorf("multipart file copy failed: %w", err))
+	}
+	writer.Close()
+
+	uri := c.base + pushURI
+	req, err := http.NewRequest(http.MethodPost, uri, &buf)
+	if err != nil {
+		return nil, c.fail(err)
+	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("OData-Version", "4.0")
+	c.setAuth(req)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, c.fail(err)
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(resp.Body)
+
+	if resp.StatusCode >= 400 {
+		return nil, c.fail(fmt.Errorf("http %d: %s", resp.StatusCode, string(respBody)))
+	}
+
+	result := &AsyncResult{Accepted: resp.StatusCode == http.StatusAccepted, InitialHTTPCode: resp.StatusCode, Message: "multipart push submitted"}
+	if resp.StatusCode == http.StatusAccepted {
+		result.TaskMonitorURI = resp.Header.Get("Location")
+		result.TaskURI = resp.Header.Get("Location")
+		result.Message = "accepted"
+	}
+	c.tracker.recordSuccess()
+	return result, nil
 }
 
 func (c *liveClient) StartUpdate() (*AsyncResult, error) {
@@ -338,6 +489,7 @@ func (c *liveClient) Close() error {
 		return nil
 	}
 	c.closed = true
+	c.logoutSession()
 	c.tracker.setConnected(false)
 	return nil
 }
@@ -407,7 +559,7 @@ func (c *liveClient) postAction(resourceURI, actionName string, payload map[stri
 }
 
 func (c *liveClient) getJSON(path string, out interface{}, headers map[string]string) error {
-	_, status, body, err := c.do(http.MethodGet, path, nil, headersInto(headers))
+	_, status, body, err := c.doWithRetry(http.MethodGet, path, nil, headersInto(headers))
 	if err != nil {
 		return c.fail(err)
 	}
@@ -423,7 +575,7 @@ func (c *liveClient) getJSON(path string, out interface{}, headers map[string]st
 }
 
 func (c *liveClient) getJSONWithHeaders(path string, out interface{}) (http.Header, error) {
-	headers, status, body, err := c.do(http.MethodGet, path, nil, nil)
+	headers, status, body, err := c.doWithRetry(http.MethodGet, path, nil, nil)
 	if err != nil {
 		return nil, c.fail(err)
 	}
@@ -439,7 +591,7 @@ func (c *liveClient) getJSONWithHeaders(path string, out interface{}) (http.Head
 }
 
 func (c *liveClient) getJSONStatus(path string, out interface{}) (http.Header, int, error) {
-	headers, status, body, err := c.do(http.MethodGet, path, nil, nil)
+	headers, status, body, err := c.doWithRetry(http.MethodGet, path, nil, nil)
 	if err != nil {
 		return nil, 0, c.fail(err)
 	}
@@ -473,6 +625,29 @@ func (c *liveClient) doJSON(method, path string, payload interface{}, headers ma
 	return resHeaders, status, nil
 }
 
+func (c *liveClient) doWithRetry(method, path string, body []byte, headers map[string]string) (http.Header, int, []byte, error) {
+	var lastErr error
+	for attempt := 0; attempt < defaultRetryAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(defaultRetryDelay * time.Duration(1<<(attempt-1)))
+		}
+		h, status, respBody, err := c.do(method, path, body, headers)
+		if err != nil {
+			lastErr = err
+			if isTransportError(err) {
+				continue
+			}
+			return nil, 0, nil, err
+		}
+		if isRetryableStatus(status) {
+			lastErr = fmt.Errorf("http %d: %s", status, string(respBody))
+			continue
+		}
+		return h, status, respBody, nil
+	}
+	return nil, 0, nil, lastErr
+}
+
 func (c *liveClient) do(method, path string, body []byte, headers map[string]string) (http.Header, int, []byte, error) {
 	uri := path
 	if !strings.HasPrefix(path, "http://") && !strings.HasPrefix(path, "https://") {
@@ -494,11 +669,7 @@ func (c *liveClient) do(method, path string, body []byte, headers map[string]str
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if c.cfg.BasicAuth {
-		req.SetBasicAuth(c.cfg.Username, c.cfg.Password)
-	} else if c.cfg.SessionToken != "" {
-		req.Header.Set("X-Auth-Token", c.cfg.SessionToken)
-	}
+	c.setAuth(req)
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
@@ -515,10 +686,33 @@ func (c *liveClient) do(method, path string, body []byte, headers map[string]str
 	return resp.Header, resp.StatusCode, respBody, nil
 }
 
+func (c *liveClient) setAuth(req *http.Request) {
+	if c.cfg.BasicAuth {
+		req.SetBasicAuth(c.cfg.Username, c.cfg.Password)
+	} else if c.sessionToken != "" {
+		req.Header.Set("X-Auth-Token", c.sessionToken)
+	}
+}
+
 func (c *liveClient) fail(err error) error {
 	ne := CategorizeError(err)
 	c.tracker.recordFailure(ne.Category, err)
 	return err
+}
+
+func isTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return containsAny(msg, "connection refused", "connection reset", "broken pipe",
+		"no such host", "network is unreachable", "dial tcp", "timeout", "deadline exceeded")
+}
+
+func isRetryableStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable ||
+		status == http.StatusBadGateway || status == http.StatusGatewayTimeout ||
+		status == http.StatusRequestTimeout
 }
 
 func normalizeResourceURI(v, prefix string) string {
