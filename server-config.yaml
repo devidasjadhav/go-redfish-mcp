@@ -21,9 +21,22 @@ transport: "streamable" # stdio | sse | streamable
 mock_mode: false
 # mock_profile_path: "./redfish/testdata"
 
+# Multi-host mode: uncomment to manage multiple BMC endpoints
+# default_host: "bmc1"
+# hosts:
+#   - id: bmc1
+#     endpoint: "https://bmc1.local"
+#     username: "admin"
+#     password: "changeme"
+#   - id: bmc2
+#     endpoint: "https://bmc2.local"
+#     username: "admin"
+#     password: "changeme"
+#     insecure_skip_verify: true
+
 action_policy:
   actions_enabled: false
-  # action_allowlist: "reset,boot,indicator,update"
+  # action_allowlist: "reset,boot,indicator,update,raw"
   # action_denylist: "raw"
   # resource_allowlist: "/redfish/v1/Systems,/redfish/v1/Managers"
   # resource_denylist: "/redfish/v1/Systems/UnsafeNode"
