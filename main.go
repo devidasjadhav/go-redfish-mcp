@@ -85,12 +85,16 @@ func main() {
 		return
 	}
 
-	policy, err := redfish.LoadActionPolicy(config.ToActionPolicyOverrides(fileCfg))
+	policyOverrides := config.ToActionPolicyOverrides(fileCfg)
+	policy, err := redfish.LoadActionPolicy(toRedfishOverrides(policyOverrides))
 	if err != nil {
 		fatalf("failed to load action policy: %v", err)
 	}
 
-	log.Printf("starting redfish-mcp-server version=%s transport=%s mock_mode=%v", version, opts.Transport, opts.MockMode)
+	hosts := toRedfishHosts(config.ToRedfishHosts(fileCfg))
+	defaultHostID := config.GetDefaultHost(fileCfg)
+
+	log.Printf("starting redfish-mcp-server version=%s transport=%s mock_mode=%v hosts=%d", version, opts.Transport, opts.MockMode, len(hosts)+1)
 	if opts.InsecureSkipVerify {
 		log.Printf("WARNING: insecure TLS mode enabled (certificate verification disabled)")
 	}
@@ -102,35 +106,23 @@ func main() {
 	}
 	log.Printf("action policy enabled=%v has_allowlist=%v", policy.Enabled(), policy.HasAllowlist())
 
-	var client redfish.Client
-	if opts.MockMode {
-		client = redfish.NewMockClient()
-	} else {
-		client, err = redfish.NewClient(&redfish.ClientConfig{
-			Endpoint:            opts.RedfishEndpoint,
-			Username:            opts.Username,
-			Password:            opts.Password,
-			SessionID:           opts.SessionID,
-			SessionToken:        opts.SessionToken,
-			BasicAuth:           opts.BasicAuth,
-			InsecureSkipVerify:  opts.InsecureSkipVerify,
-			RequestTimeout:      opts.RequestTimeout,
-			TLSHandshakeTimeout: opts.TLSHandshakeTimeout,
-			ReuseConnections:    opts.ReuseConnections,
-			MaxConcurrentReqs:   opts.MaxConcurrentReqs,
-		})
-		if err != nil {
-			fatalf("failed to create Redfish client: %v", err)
-		}
+	registry, err := redfish.NewHostRegistry(hosts, optsToClientConfig(opts), defaultHostID, opts.MockMode)
+	if err != nil {
+		fatalf("failed to initialize host registry: %v", err)
 	}
 	defer func() {
-		if cerr := client.Close(); cerr != nil {
-			log.Printf("client close error: %v", cerr)
+		if cerr := registry.Close(); cerr != nil {
+			log.Printf("registry close error: %v", cerr)
 		}
 	}()
 
+	defaultClient, err := registry.Default()
+	if err != nil {
+		fatalf("no default client: %v", err)
+	}
+
 	s := mcp.NewServer(&mcp.Implementation{Name: "redfish-mcp-server", Version: version}, nil)
-	redfish.RegisterTools(s, client, policy)
+	redfish.RegisterTools(s, defaultClient, policy, registry)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -138,6 +130,56 @@ func main() {
 	if err := mcpserver.Run(ctx, opts.Transport, s, version); err != nil {
 		fatalf("runtime error: %v", err)
 	}
+}
+
+func optsToClientConfig(opts *config.RuntimeOptions) *redfish.ClientConfig {
+	return &redfish.ClientConfig{
+		Endpoint:            opts.RedfishEndpoint,
+		Username:            opts.Username,
+		Password:            opts.Password,
+		SessionID:           opts.SessionID,
+		SessionToken:        opts.SessionToken,
+		BasicAuth:           opts.BasicAuth,
+		InsecureSkipVerify:  opts.InsecureSkipVerify,
+		RequestTimeout:      opts.RequestTimeout,
+		TLSHandshakeTimeout: opts.TLSHandshakeTimeout,
+		ReuseConnections:    opts.ReuseConnections,
+		MaxConcurrentReqs:   opts.MaxConcurrentReqs,
+	}
+}
+
+func toRedfishOverrides(co *config.ActionPolicyOverrides) *redfish.ActionPolicyOverrides {
+	if co == nil {
+		return nil
+	}
+	return &redfish.ActionPolicyOverrides{
+		ActionsEnabled:    co.ActionsEnabled,
+		ActionAllowlist:   co.ActionAllowlist,
+		ActionDenylist:    co.ActionDenylist,
+		ResourceAllowlist: co.ResourceAllowlist,
+		ResourceDenylist:  co.ResourceDenylist,
+	}
+}
+
+func toRedfishHosts(hcs []config.HostConfig) []redfish.HostConfig {
+	if len(hcs) == 0 {
+		return nil
+	}
+	out := make([]redfish.HostConfig, len(hcs))
+	for i, h := range hcs {
+		out[i] = redfish.HostConfig{
+			ID:                 h.ID,
+			Endpoint:           h.Endpoint,
+			Username:           h.Username,
+			Password:           h.Password,
+			SessionID:          h.SessionID,
+			SessionToken:       h.SessionToken,
+			BasicAuth:          h.BasicAuth,
+			InsecureSkipVerify: h.InsecureSkipVerify,
+			RequestTimeout:     h.RequestTimeout,
+		}
+	}
+	return out
 }
 
 func envString(key, fallback string) string {

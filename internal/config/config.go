@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/devidasjadhav/go-redfish-mcp/redfish"
 	"gopkg.in/yaml.v3"
 )
 
@@ -31,7 +30,22 @@ type AppConfig struct {
 	MockMode            *bool   `json:"mock_mode" yaml:"mock_mode"`
 	MockProfilePath     *string `json:"mock_profile_path" yaml:"mock_profile_path"`
 
+	Hosts        []HostConfig        `json:"hosts" yaml:"hosts"`
+	DefaultHost  *string             `json:"default_host" yaml:"default_host"`
 	ActionPolicy *ActionPolicyConfig `json:"action_policy" yaml:"action_policy"`
+}
+
+// HostConfig defines a single Redfish endpoint in multi-host mode.
+type HostConfig struct {
+	ID                 string `json:"id" yaml:"id"`
+	Endpoint           string `json:"endpoint" yaml:"endpoint"`
+	Username           string `json:"username,omitempty" yaml:"username,omitempty"`
+	Password           string `json:"password,omitempty" yaml:"password,omitempty"`
+	SessionID          string `json:"session_id,omitempty" yaml:"session_id,omitempty"`
+	SessionToken       string `json:"session_token,omitempty" yaml:"session_token,omitempty"`
+	BasicAuth          bool   `json:"basic_auth,omitempty" yaml:"basic_auth,omitempty"`
+	InsecureSkipVerify bool   `json:"insecure_skip_verify,omitempty" yaml:"insecure_skip_verify,omitempty"`
+	RequestTimeout     string `json:"request_timeout,omitempty" yaml:"request_timeout,omitempty"`
 }
 
 // ActionPolicyConfig declares optional action-safety policy overrides from config.
@@ -182,17 +196,46 @@ func ValidateRuntimeOptions(opts *RuntimeOptions) error {
 	return nil
 }
 
-// ToActionPolicyOverrides converts config-file policy values into redfish policy overrides.
-func ToActionPolicyOverrides(cfg *AppConfig) *redfish.ActionPolicyOverrides {
+// ActionPolicyOverrides holds resolved policy values for the redfish package.
+type ActionPolicyOverrides struct {
+	ActionsEnabled    *bool
+	ActionAllowlist   *string
+	ActionDenylist    *string
+	ResourceAllowlist *string
+	ResourceDenylist  *string
+}
+
+// ToActionPolicyOverrides converts config-file policy values into overrides.
+func ToActionPolicyOverrides(cfg *AppConfig) *ActionPolicyOverrides {
 	if cfg == nil || cfg.ActionPolicy == nil {
 		return nil
 	}
 
-	return &redfish.ActionPolicyOverrides{
+	return &ActionPolicyOverrides{
 		ActionsEnabled:    cfg.ActionPolicy.ActionsEnabled,
 		ActionAllowlist:   cfg.ActionPolicy.ActionAllowlist,
 		ActionDenylist:    cfg.ActionPolicy.ActionDenylist,
 		ResourceAllowlist: cfg.ActionPolicy.ResourceAllowlist,
 		ResourceDenylist:  cfg.ActionPolicy.ResourceDenylist,
 	}
+}
+
+// ToRedfishHosts converts config-file hosts to plain HostConfig slices.
+func ToRedfishHosts(cfg *AppConfig) []HostConfig {
+	if cfg == nil || len(cfg.Hosts) == 0 {
+		return nil
+	}
+	out := make([]HostConfig, len(cfg.Hosts))
+	for i, h := range cfg.Hosts {
+		out[i] = HostConfig(h)
+	}
+	return out
+}
+
+// GetDefaultHost returns the configured default host ID.
+func GetDefaultHost(cfg *AppConfig) string {
+	if cfg == nil || cfg.DefaultHost == nil {
+		return ""
+	}
+	return *cfg.DefaultHost
 }
