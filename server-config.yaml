@@ -1,0 +1,29 @@
+# Example configuration for redfish-mcp-server
+
+redfish_endpoint: "https://bmc.example.local"
+username: "admin"
+password: "changeme"
+
+# Optional session-based auth (instead of username/password)
+# session_id: "session-id"
+# session_token: "session-token"
+
+basic_auth: false
+insecure_skip_verify: false
+
+request_timeout: "30s"
+tls_handshake_timeout: "10s"
+reuse_connections: true
+max_concurrent_requests: 4
+
+transport: "streamable" # stdio | sse | streamable
+
+mock_mode: false
+# mock_profile_path: "./redfish/testdata"
+
+action_policy:
+  actions_enabled: false
+  # action_allowlist: "reset,boot,indicator,update"
+  # action_denylist: "raw"
+  # resource_allowlist: "/redfish/v1/Systems,/redfish/v1/Managers"
+  # resource_denylist: "/redfish/v1/Systems/UnsafeNode"
