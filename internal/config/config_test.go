@@ -133,6 +133,30 @@ func TestValidateRuntimeOptionsInvalidTransport(t *testing.T) {
 	}
 }
 
+func TestToActionPolicyOverrides(t *testing.T) {
+	cfg := &AppConfig{
+		ActionPolicy: &ActionPolicyConfig{
+			ActionsEnabled:    ptr(true),
+			ActionAllowlist:   ptr("reset,boot"),
+			ResourceAllowlist: ptr("/redfish/v1/Systems"),
+		},
+	}
+
+	overrides := ToActionPolicyOverrides(cfg)
+	if overrides == nil {
+		t.Fatal("expected non-nil overrides")
+	}
+	if overrides.ActionsEnabled == nil || !*overrides.ActionsEnabled {
+		t.Fatal("expected actions_enabled true")
+	}
+	if overrides.ActionAllowlist == nil || *overrides.ActionAllowlist != "reset,boot" {
+		t.Fatal("expected action allowlist to be propagated")
+	}
+	if overrides.ResourceAllowlist == nil || *overrides.ResourceAllowlist != "/redfish/v1/Systems" {
+		t.Fatal("expected resource allowlist to be propagated")
+	}
+}
+
 func ptr[T any](v T) *T {
 	return &v
 }

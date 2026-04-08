@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/devidasjadhav/go-redfish-mcp/redfish"
 	"gopkg.in/yaml.v3"
 )
 
@@ -179,4 +180,19 @@ func ValidateRuntimeOptions(opts *RuntimeOptions) error {
 	}
 
 	return nil
+}
+
+// ToActionPolicyOverrides converts config-file policy values into redfish policy overrides.
+func ToActionPolicyOverrides(cfg *AppConfig) *redfish.ActionPolicyOverrides {
+	if cfg == nil || cfg.ActionPolicy == nil {
+		return nil
+	}
+
+	return &redfish.ActionPolicyOverrides{
+		ActionsEnabled:    cfg.ActionPolicy.ActionsEnabled,
+		ActionAllowlist:   cfg.ActionPolicy.ActionAllowlist,
+		ActionDenylist:    cfg.ActionPolicy.ActionDenylist,
+		ResourceAllowlist: cfg.ActionPolicy.ResourceAllowlist,
+		ResourceDenylist:  cfg.ActionPolicy.ResourceDenylist,
+	}
 }
