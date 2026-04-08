@@ -15,6 +15,7 @@ func RegisterTools(s *mcp.Server, client Client, actionPolicy *ActionPolicy, reg
 	registerActionTools(s, client, actionPolicy)
 	registerUpdateTools(s, client, actionPolicy)
 	registerTaskTools(s, client)
+	registerAdvancedTools(s, client, actionPolicy)
 	if len(registry) > 0 && registry[0] != nil {
 		registerHostTools(s, registry[0])
 	}
